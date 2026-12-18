@@ -108,6 +108,7 @@ int clusterNodeIsPrimary(clusterNode *n);
 int clusterNodeIsVotingPrimary(clusterNode *n);
 char **getClusterNodesList(size_t *numnodes);
 char *clusterNodeIp(clusterNode *node, client *c);
+char *clusterNodeRdmaIp(clusterNode *node, client *c, int *port);
 int clusterNodeIsReplica(clusterNode *node);
 clusterNode *clusterNodeGetPrimary(clusterNode *node);
 char *clusterNodeGetName(clusterNode *node);

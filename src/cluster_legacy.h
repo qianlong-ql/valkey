@@ -250,6 +250,7 @@ typedef enum {
     CLUSTERMSG_EXT_TYPE_CLIENT_TLS_PORT,
     CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE,
     CLUSTERMSG_EXT_TYPE_REPLICA_PRIORITY,
+    CLUSTERMSG_EXT_TYPE_RDMA_PORT,
 } clusterMsgPingtypes;
 
 /* Helper function for making sure extensions are eight byte aligned. */
@@ -506,6 +507,7 @@ struct _clusterNode {
     int cport;                               /* Latest known cluster port of this node. */
     int announce_client_tcp_port;            /* Port for clients only. */
     int announce_client_tls_port;            /* TLS port for clients only. */
+    uint16_t rdma_port;                      /* Latest known RDMA client port. */
     clusterLink *link;                       /* TCP/IP link established toward this node */
     clusterLink *inbound_link;               /* TCP/IP link accepted from this node */
     rax *fail_reports;                       /* Radix tree for failure reports with sorted order by timestamp */

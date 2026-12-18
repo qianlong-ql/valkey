@@ -203,6 +203,22 @@ static inline int defaultClientPort(void) {
     return server.tls_cluster ? server.tls_port : server.port;
 }
 
+static uint16_t clusterLocalRdmaPort(void) {
+#ifdef USE_RDMA
+    const connListener *listener = &server.listeners[CONN_TYPE_RDMA];
+    return listener->count > 0 ? listener->port : 0;
+#else
+    return 0;
+#endif
+}
+
+char *clusterNodeRdmaIp(clusterNode *node, client *c, int *port) {
+    if (clusterNodePending(node)) return NULL;
+    *port = node == myself ? clusterLocalRdmaPort() : node->rdma_port;
+    char *ip = clusterNodeIp(node, c);
+    return *port && ip[0] ? ip : NULL;
+}
+
 /* Return node name if the link has the node associated to it
  * or else return "<unknown>". */
 static inline char *clusterLinkGetNodeName(clusterLink *link) {
@@ -2238,6 +2254,7 @@ clusterNode *createClusterNode(char *nodename, int flags) {
     node->tls_port = 0;
     node->announce_client_tcp_port = 0;
     node->announce_client_tls_port = 0;
+    node->rdma_port = 0;
     node->fail_reports = raxNew();
     node->orphaned_time = 0;
     node->repl_offset = 0;
@@ -3792,6 +3809,7 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
         writePortPingExtIfNonzero(&totlen, &cursor, CLUSTERMSG_EXT_TYPE_CLIENT_PORT, myself->announce_client_tcp_port);
     extensions +=
         writePortPingExtIfNonzero(&totlen, &cursor, CLUSTERMSG_EXT_TYPE_CLIENT_TLS_PORT, myself->announce_client_tls_port);
+    extensions += writePortPingExtIfNonzero(&totlen, &cursor, CLUSTERMSG_EXT_TYPE_RDMA_PORT, clusterLocalRdmaPort());
     extensions +=
         writeSdsPingExtIfNonempty(&totlen, &cursor, CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE, myself->availability_zone);
 
@@ -3916,6 +3934,7 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
     char *ext_clientipv6 = NULL;
     int ext_clientport = 0;
     int ext_clienttlsport = 0;
+    uint16_t ext_rdma_port = 0;
     char *ext_shardid = NULL;
     unsigned int ext_replica_priority = 0;
     uint16_t extensions = ntohs(hdr->extensions);
@@ -3946,6 +3965,10 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
             clusterMsgPingExtClientTlsPort *clienttlsport_ext =
                 (clusterMsgPingExtClientTlsPort *)&(ext->ext[0].announce_client_tls_port);
             ext_clienttlsport = ntohs(clienttlsport_ext->announce_client_tls_port);
+        } else if (type == CLUSTERMSG_EXT_TYPE_RDMA_PORT) {
+            if (getPingExtLength(ext) == getAlignedPingExtSize(sizeof(clusterMsgPingExtClientPort))) {
+                ext_rdma_port = ntohs(ext->ext[0].announce_client_port.announce_client_port);
+            }
         } else if (type == CLUSTERMSG_EXT_TYPE_FORGOTTEN_NODE) {
             clusterMsgPingExtForgottenNode *forgotten_node_ext = &(ext->ext[0].forgotten_node);
             clusterNode *n = clusterLookupNode(forgotten_node_ext->name, CLUSTER_NAMELEN);
@@ -4007,6 +4030,10 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
     updateAnnouncedClientIpV6(sender, ext_clientipv6);
     updateAnnouncedClientPort(sender, ext_clientport);
     updateAnnouncedClientTlsPort(sender, ext_clienttlsport);
+    if (sender != myself && !nodeInHandshake(sender) && sender->rdma_port != ext_rdma_port) {
+        sender->rdma_port = ext_rdma_port;
+        clearCachedClusterSlotsResponse();
+    }
     updateAvailabilityZone(sender, ext_availability_zone);
     /* Apply the sender's replica priority. ext_replica_priority defaults to 0,
      * so a node that doesn't advertise the extension (old version, reverted to
@@ -8216,6 +8243,16 @@ void addNodeDetailsToShardReply(client *c, clusterNode *node) {
     addReplyBulkCString(c, "ip");
     addReplyBulkCString(c, clusterNodeIp(node, c));
     reply_count++;
+
+    int rdma_port;
+    char *rdma_ip = clusterNodeRdmaIp(node, c, &rdma_port);
+    if (rdma_ip) {
+        addReplyBulkCString(c, "rdma-ip");
+        addReplyBulkCString(c, rdma_ip);
+        addReplyBulkCString(c, "rdma-port");
+        addReplyLongLong(c, rdma_port);
+        reply_count += 2;
+    }
 
     addReplyBulkCString(c, "endpoint");
     addReplyBulkCString(c, clusterNodePreferredEndpoint(node, c));
