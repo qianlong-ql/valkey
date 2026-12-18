@@ -1482,7 +1482,7 @@ void addNodeToNodeReply(client *c, clusterNode *node) {
     }
 
     int rdma_port;
-    char *rdma_ip = clusterNodeRdmaIp(node, c, &rdma_port);
+    const char *rdma_ip = clusterNodeRdmaIp(node, &rdma_port);
     if (rdma_ip) length += 2;
     addReplyMapLen(c, length);
 

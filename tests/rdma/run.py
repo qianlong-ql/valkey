@@ -196,18 +196,20 @@ def test_cluster_rdma_endpoints(svrpath, clipath, tmpdir, ipaddr):
     listeners = []
     servers = []
     family = socket.AF_INET6 if ':' in ipaddr else socket.AF_INET
+    tcp_ip = '::1' if family == socket.AF_INET6 else '127.0.0.1'
     try:
         for _ in range(4):
             sock = socket.socket(family)
             listeners.append(sock)
-            sock.bind((ipaddr, 0))
+            sock.bind((tcp_ip, 0))
         ports = [s.getsockname()[1] for s in listeners]
     finally:
         for sock in listeners:
             sock.close()
 
     def cli(port, *args, options=(), error=None):
-        result = subprocess.run([clipath, '-h', ipaddr, '-p', str(port), '-t', '2', '-e', *options, *args],
+        destination = ipaddr if '--rdma' in options else tcp_ip
+        result = subprocess.run([clipath, '-h', destination, '-p', str(port), '-t', '2', '-e', *options, *args],
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=8, text=True)
         if error is not None:
             if not result.returncode or error not in result.stdout:
@@ -242,10 +244,10 @@ def test_cluster_rdma_endpoints(svrpath, clipath, tmpdir, ipaddr):
     try:
         for i, rdma_port in enumerate((RDMA_PORT, 0)):
             cmd = server_base_cmd(svrpath, tmpdir, ipaddr) + [
-                '--port', str(ports[i]), '--bind', ipaddr, '--protected-mode', 'no', '--save', '',
+                '--port', str(ports[i]), '--bind', tcp_ip, '--save', '',
                 '--cluster-enabled', 'yes', '--cluster-port', str(ports[2 + i]),
                 '--cluster-config-file', 'nodes-rdma-{}.conf'.format(i),
-                '--cluster-announce-ip', ipaddr, '--rdma-port', str(rdma_port)]
+                '--cluster-announce-ip', tcp_ip, '--rdma-port', str(rdma_port)]
             server = start_server(cmd, os.path.join(tmpdir, 'server-rdma-cluster-{}.log'.format(i)))
             if server is None:
                 return 1
@@ -253,7 +255,7 @@ def test_cluster_rdma_endpoints(svrpath, clipath, tmpdir, ipaddr):
         ids = [cli(p, 'CLUSTER', 'MYID') for p in ports[:2]]
         cli(ports[0], 'CLUSTER', 'ADDSLOTSRANGE', '0', '8191')
         cli(ports[1], 'CLUSTER', 'ADDSLOTSRANGE', '8192', '16383')
-        cli(ports[0], 'CLUSTER', 'MEET', ipaddr, str(ports[1]), str(ports[3]))
+        cli(ports[0], 'CLUSTER', 'MEET', tcp_ip, str(ports[1]), str(ports[3]))
         wait_topology(1, (RDMA_PORT, None))
         if 'rdma-' in cli(ports[1], 'CLUSTER', 'NODES'):
             raise RuntimeError('CLUSTER NODES returned RDMA metadata')
@@ -268,7 +270,10 @@ def test_cluster_rdma_endpoints(svrpath, clipath, tmpdir, ipaddr):
         if cli(RDMA_PORT, 'PING', options=('--rdma',)) != 'PONG':
             raise RuntimeError('RDMA listener did not recover after rollback')
         wait_topology(1, (RDMA_PORT, RDMA_PORT + 1))
-        print('Valkey Over RDMA cluster rollout and port rollback [OK]')
+        cli(ports[1], 'CONFIG', 'SET', 'rdma-port', '0')
+        wait_topology(0, (RDMA_PORT, None))
+        wait_topology(1, (RDMA_PORT, None))
+        print('Valkey Over RDMA cluster rollout, separate bind IP and port rollback [OK]')
         return 0
     except (RuntimeError, ValueError, subprocess.SubprocessError) as err:
         print('Valkey Over RDMA cluster rollout and port rollback [FAILED]: {}'.format(err))

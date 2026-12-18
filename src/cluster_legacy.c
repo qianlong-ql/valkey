@@ -203,20 +203,33 @@ static inline int defaultClientPort(void) {
     return server.tls_cluster ? server.tls_port : server.port;
 }
 
-static uint16_t clusterLocalRdmaPort(void) {
-#ifdef USE_RDMA
-    const connListener *listener = &server.listeners[CONN_TYPE_RDMA];
-    return listener->count > 0 ? listener->port : 0;
-#else
-    return 0;
-#endif
+static int rdmaIpIsUsable(const char *ip) {
+    struct in_addr v4;
+    struct in6_addr v6;
+    if (inet_pton(AF_INET, ip, &v4) != 1) {
+        if (inet_pton(AF_INET6, ip, &v6) != 1) return 0;
+        if (!IN6_IS_ADDR_V4MAPPED(&v6)) {
+            return !IN6_IS_ADDR_UNSPECIFIED(&v6) && !IN6_IS_ADDR_MULTICAST(&v6) && !IN6_IS_ADDR_LINKLOCAL(&v6);
+        }
+        memcpy(&v4, &v6.s6_addr[12], sizeof(v4));
+    }
+    uint32_t addr = ntohl(v4.s_addr);
+    return addr != INADDR_ANY && addr != INADDR_BROADCAST && !IN_MULTICAST(addr);
 }
 
-char *clusterNodeRdmaIp(clusterNode *node, client *c, int *port) {
+const char *clusterNodeRdmaIp(clusterNode *node, int *port) {
     if (clusterNodePending(node)) return NULL;
-    *port = node == myself ? clusterLocalRdmaPort() : node->rdma_port;
-    char *ip = clusterNodeIp(node, c);
-    return *port && ip[0] ? ip : NULL;
+    if (node != myself) {
+        *port = node->rdma_port;
+        return *port && node->rdma_ip[0] ? node->rdma_ip : NULL;
+    }
+    const connListener *listener = &server.listeners[CONN_TYPE_RDMA];
+    if (listener->count == 0 || listener->bindaddr_count != 1) return NULL;
+    const char *ip = listener->bindaddr[0];
+    if (*ip == '-') ip++;
+    if (!rdmaIpIsUsable(ip)) return NULL;
+    *port = listener->port;
+    return ip;
 }
 
 /* Return node name if the link has the node associated to it
@@ -2255,6 +2268,7 @@ clusterNode *createClusterNode(char *nodename, int flags) {
     node->announce_client_tcp_port = 0;
     node->announce_client_tls_port = 0;
     node->rdma_port = 0;
+    node->rdma_ip[0] = '\0';
     node->fail_reports = raxNew();
     node->orphaned_time = 0;
     node->repl_offset = 0;
@@ -3809,7 +3823,20 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
         writePortPingExtIfNonzero(&totlen, &cursor, CLUSTERMSG_EXT_TYPE_CLIENT_PORT, myself->announce_client_tcp_port);
     extensions +=
         writePortPingExtIfNonzero(&totlen, &cursor, CLUSTERMSG_EXT_TYPE_CLIENT_TLS_PORT, myself->announce_client_tls_port);
-    extensions += writePortPingExtIfNonzero(&totlen, &cursor, CLUSTERMSG_EXT_TYPE_RDMA_PORT, clusterLocalRdmaPort());
+    int rdma_port;
+    const char *rdma_ip = clusterNodeRdmaIp(myself, &rdma_port);
+    if (rdma_ip) {
+        uint32_t size = getAlignedPingExtSize(sizeof(clusterMsgPingExtRdmaIp));
+        extensions += writePortPingExtIfNonzero(&totlen, &cursor, CLUSTERMSG_EXT_TYPE_RDMA_PORT, rdma_port);
+        if (cursor) {
+            clusterMsgPingExtRdmaIp *ext = preparePingExt(cursor, CLUSTERMSG_EXT_TYPE_RDMA_IP, size);
+            memset(ext, 0, size - sizeof(*cursor));
+            valkey_strlcpy(ext->ip, rdma_ip, sizeof(ext->ip));
+            cursor = getNextPingExt(cursor);
+        }
+        totlen += size;
+        extensions++;
+    }
     extensions +=
         writeSdsPingExtIfNonempty(&totlen, &cursor, CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE, myself->availability_zone);
 
@@ -3935,6 +3962,7 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
     int ext_clientport = 0;
     int ext_clienttlsport = 0;
     uint16_t ext_rdma_port = 0;
+    const char *ext_rdma_ip = "";
     char *ext_shardid = NULL;
     unsigned int ext_replica_priority = 0;
     uint16_t extensions = ntohs(hdr->extensions);
@@ -3968,6 +3996,11 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
         } else if (type == CLUSTERMSG_EXT_TYPE_RDMA_PORT) {
             if (getPingExtLength(ext) == getAlignedPingExtSize(sizeof(clusterMsgPingExtClientPort))) {
                 ext_rdma_port = ntohs(ext->ext[0].announce_client_port.announce_client_port);
+            }
+        } else if (type == CLUSTERMSG_EXT_TYPE_RDMA_IP) {
+            if (getPingExtLength(ext) == getAlignedPingExtSize(sizeof(clusterMsgPingExtRdmaIp))) {
+                const char *ip = ext->ext[0].rdma_ip.ip;
+                if (memchr(ip, '\0', sizeof(ext->ext[0].rdma_ip.ip)) && rdmaIpIsUsable(ip)) ext_rdma_ip = ip;
             }
         } else if (type == CLUSTERMSG_EXT_TYPE_FORGOTTEN_NODE) {
             clusterMsgPingExtForgottenNode *forgotten_node_ext = &(ext->ext[0].forgotten_node);
@@ -4030,8 +4063,14 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
     updateAnnouncedClientIpV6(sender, ext_clientipv6);
     updateAnnouncedClientPort(sender, ext_clientport);
     updateAnnouncedClientTlsPort(sender, ext_clienttlsport);
-    if (sender != myself && !nodeInHandshake(sender) && sender->rdma_port != ext_rdma_port) {
+    if (!ext_rdma_port || !*ext_rdma_ip) {
+        ext_rdma_port = 0;
+        ext_rdma_ip = "";
+    }
+    if (sender != myself && !nodeInHandshake(sender) &&
+        (sender->rdma_port != ext_rdma_port || strcmp(sender->rdma_ip, ext_rdma_ip))) {
         sender->rdma_port = ext_rdma_port;
+        valkey_strlcpy(sender->rdma_ip, ext_rdma_ip, sizeof(sender->rdma_ip));
         clearCachedClusterSlotsResponse();
     }
     updateAvailabilityZone(sender, ext_availability_zone);
@@ -8245,7 +8284,7 @@ void addNodeDetailsToShardReply(client *c, clusterNode *node) {
     reply_count++;
 
     int rdma_port;
-    char *rdma_ip = clusterNodeRdmaIp(node, c, &rdma_port);
+    const char *rdma_ip = clusterNodeRdmaIp(node, &rdma_port);
     if (rdma_ip) {
         addReplyBulkCString(c, "rdma-ip");
         addReplyBulkCString(c, rdma_ip);

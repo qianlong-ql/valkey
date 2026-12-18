@@ -251,6 +251,7 @@ typedef enum {
     CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE,
     CLUSTERMSG_EXT_TYPE_REPLICA_PRIORITY,
     CLUSTERMSG_EXT_TYPE_RDMA_PORT,
+    CLUSTERMSG_EXT_TYPE_RDMA_IP,
 } clusterMsgPingtypes;
 
 /* Helper function for making sure extensions are eight byte aligned. */
@@ -300,6 +301,10 @@ typedef struct {
 } clusterMsgPingExtReplicaPriority;
 
 typedef struct {
+    char ip[NET_IP_STR_LEN];
+} clusterMsgPingExtRdmaIp;
+
+typedef struct {
     uint32_t length; /* Total length of this extension message (including this header) */
     uint16_t type;   /* Type of this extension message (see clusterMsgPingtypes) */
     uint16_t unused; /* 16 bits of padding to make this structure 8 byte aligned. */
@@ -314,6 +319,7 @@ typedef struct {
         clusterMsgPingExtClientTlsPort announce_client_tls_port;
         clusterMsgPingExtAvailabilityZone availability_zone;
         clusterMsgPingExtReplicaPriority replica_priority;
+        clusterMsgPingExtRdmaIp rdma_ip;
     } ext[]; /* Actual extension information, formatted so that the data is 8
               * byte aligned, regardless of its content. */
 } clusterMsgPingExt;
@@ -508,6 +514,7 @@ struct _clusterNode {
     int announce_client_tcp_port;            /* Port for clients only. */
     int announce_client_tls_port;            /* TLS port for clients only. */
     uint16_t rdma_port;                      /* Latest known RDMA client port. */
+    char rdma_ip[NET_IP_STR_LEN];            /* Latest known RDMA client IP. */
     clusterLink *link;                       /* TCP/IP link established toward this node */
     clusterLink *inbound_link;               /* TCP/IP link accepted from this node */
     rax *fail_reports;                       /* Radix tree for failure reports with sorted order by timestamp */
