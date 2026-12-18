@@ -1810,12 +1810,16 @@ static int cliRefreshRdmaTopology(void) {
 }
 
 static valkeyContext *cliOpenConnection(const char *host, int port, int flags) {
-    valkeyContext *ctx = valkeyConnectWrapper(config.ct, host, port, config.connect_timeout, 0, config.mptcp);
+    struct timeval timeout = config.connect_timeout;
+    if (cliRdmaClusterMode() && !timeout.tv_sec && !timeout.tv_usec) timeout.tv_sec = 2;
+    valkeyContext *ctx = valkeyConnectWrapper(config.ct, host, port, timeout, 0, config.mptcp);
     if (!ctx) {
         if (!(flags & CC_QUIET)) fprintf(stderr, "Could not allocate a Valkey connection\n");
         return NULL;
     }
-    if (!ctx->err && config.tls) {
+    /* libvalkey can clear CONNECTED on RDMA rejection without setting err. */
+    int connected = !ctx->err && (config.ct != VALKEY_CONN_RDMA || (ctx->flags & VALKEY_CONNECTED));
+    if (connected && config.tls) {
         const char *err = NULL;
         if (cliSecureConnection(ctx, config.sslconfig, &err) == VALKEY_ERR && err) {
             fprintf(stderr, "Could not negotiate a TLS connection: %s\n", err);
@@ -1823,12 +1827,12 @@ static valkeyContext *cliOpenConnection(const char *host, int port, int flags) {
             return NULL;
         }
     }
-    if (!ctx->err) return ctx;
+    if (connected && !ctx->err) return ctx;
 
     if (!(flags & CC_QUIET)) {
         fprintf(stderr, "Could not connect to Valkey at ");
         if (config.ct != VALKEY_CONN_UNIX || (config.cluster_mode && config.cluster_reissue_command)) {
-            fprintf(stderr, "%s:%d: %s\n", host, port, ctx->errstr);
+            fprintf(stderr, "%s:%d: %s\n", host, port, ctx->errstr[0] ? ctx->errstr : "RDMA connection not established");
         } else {
             fprintf(stderr, "%s: %s\n", host, ctx->errstr);
         }
