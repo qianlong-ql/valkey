@@ -96,7 +96,7 @@ void clusterCommandSlots(client *c);
 void clusterCommandMyId(client *c);
 void clusterCommandMyShardId(client *c);
 void clusterCommandShards(client *c);
-sds clusterGenNodeDescription(client *c, clusterNode *node, int tls_primary);
+sds clusterGenNodeDescription(client *c, clusterNode *node, int tls_primary, bool include_rdma);
 
 int clusterNodeCoversSlot(clusterNode *n, int slot);
 int getNodeDefaultClientPort(clusterNode *n);
@@ -108,6 +108,8 @@ int clusterNodeIsPrimary(clusterNode *n);
 int clusterNodeIsVotingPrimary(clusterNode *n);
 char **getClusterNodesList(size_t *numnodes);
 char *clusterNodeIp(clusterNode *node, client *c);
+const char *clusterNodeRdmaEndpoint(clusterNode *node, int *port);
+bool clusterIsValidRdmaIp(const char *ip);
 int clusterNodeIsReplica(clusterNode *node);
 clusterNode *clusterNodeGetPrimary(clusterNode *node);
 char *clusterNodeGetName(clusterNode *node);

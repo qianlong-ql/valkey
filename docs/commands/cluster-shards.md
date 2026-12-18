@@ -35,6 +35,7 @@ The current list of attributes:
 * hostname (optional): The announced hostname to send requests to for this node.
 * port (optional): The TCP (non-TLS) port of the node. At least one of port or tls-port will be present.
 * tls-port (optional): The TLS port of the node. At least one of port or tls-port will be present.
+* rdma-endpoint and rdma-port (optional): The announced numeric IP address (string) and positive integer listener port for RDMA. Both fields are present only when the responding server has an active RDMA listener and the listed node advertises RDMA. They do not change the TCP/TLS fields or the `MOVED` redirect format.
 * role: The replication role of this node.
 * replication-offset: The replication offset of this node. This information can be used to send commands to the most up to date replicas.
 * health: Either `online`, `fail`, or `loading`. This information should be used to determine which nodes should be sent traffic. The `loading` health state should be used to know that a node is not currently eligible to serve traffic, but may be eligible in the future. 

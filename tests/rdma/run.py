@@ -9,7 +9,9 @@ This work is licensed under BSD 3-Clause, License 1 of the COPYING file in
 the top-level directory.
 ==========================================================================
 """
+import json
 import os
+import select
 import subprocess
 import netifaces
 import time
@@ -190,7 +192,111 @@ def server_base_cmd(svrpath, tmpdir, ipaddr):
             "--rdma-port", str(RDMA_PORT), "--rdma-bind", ipaddr]
 
 
-def test_rdma(ipaddr):
+def test_cluster_topology(svrpath, clipath, tmpdir, ipaddr):
+    tcp_ports = (16379, 16380)
+    rdma_ports = (RDMA_PORT, RDMA_PORT + 1)
+    new_rdma_port = RDMA_PORT + 2
+    password = "rdma-cluster-test"
+    env = dict(os.environ, VALKEYCLI_AUTH=password, VALKEYCLI_USER="default")
+    cli_base = [clipath, "--raw", "-e", "-t", "2", "-h", ipaddr]
+    rdma_cli = cli_base + ["--rdma", "-c", "-p", str(rdma_ports[0])]
+    servers = []
+    client = None
+
+    def tcp(node, *args):
+        return subprocess.check_output(cli_base + ["-p", str(tcp_ports[node]), *args],
+                                       env=env, text=True, timeout=5).strip()
+
+    def wait_for(description, condition):
+        deadline = time.monotonic() + 20
+        while not condition():
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Timed out waiting for " + description)
+            time.sleep(0.1)
+
+    def advertised_port():
+        shards = json.loads(tcp(0, "--json", "CLUSTER", "SHARDS"))
+        for shard in shards:
+            for node in shard["nodes"]:
+                if node["id"] == ids[1]:
+                    return node.get("rdma-port") if node.get("rdma-endpoint") else None
+        return None
+
+    def expect(expected, actual):
+        if actual != expected:
+            raise RuntimeError("Expected {!r}, got {!r}".format(expected, actual))
+
+    try:
+        for i in range(2):
+            cmd = [svrpath, "--bind", ipaddr, "--port", str(tcp_ports[i]),
+                   "--rdma-bind", ipaddr, "--rdma-port", str(rdma_ports[i]),
+                   "--requirepass", password, "--save", "", "--dir", tmpdir,
+                   "--cluster-enabled", "yes", "--cluster-config-file", "nodes-rdma-{}.conf".format(i),
+                   "--cluster-announce-ip", ipaddr, "--cluster-announce-rdma-ip", ipaddr]
+            svr = start_server(cmd, os.path.join(tmpdir, "server-rdma-cluster-{}.log".format(i)))
+            if svr is None:
+                return 1
+            servers.append(svr)
+        ids = [tcp(i, "CLUSTER", "MYID") for i in range(2)]
+        expect("OK", tcp(0, "CLUSTER", "ADDSLOTSRANGE", "0", "8191"))
+        expect("OK", tcp(1, "CLUSTER", "ADDSLOTSRANGE", "8192", "16383"))
+        expect("OK", tcp(0, "CLUSTER", "MEET", ipaddr, str(tcp_ports[1])))
+        wait_for("cluster convergence", lambda: all("cluster_state:ok" in tcp(i, "CLUSTER", "INFO")
+                                                     for i in range(2)))
+        wait_for("the remote RDMA advertisement", lambda: advertised_port() == rdma_ports[1])
+
+        # `foo` belongs to node 1, so this exercises a RESP2 MOVED with AUTH.
+        expect("OK", subprocess.check_output(rdma_cli + ["-2", "SET", "foo", "value"],
+                                             env=env, text=True, timeout=10).strip())
+        expect("value", tcp(1, "GET", "foo"))
+
+        # Initialize the RESP3 client before changing the target port. Its
+        # cached RDMA destination will fail to connect and must be refreshed.
+        client = subprocess.Popen(rdma_cli + ["-3"], env=env, text=True, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        client.stdin.write("PING\n")
+        client.stdin.flush()
+        if not select.select([client.stdout], [], [], 10)[0]:
+            raise RuntimeError("Timed out starting the RDMA cluster REPL")
+        expect("PONG", client.stdout.readline().strip())
+        expect("OK", tcp(1, "CONFIG", "SET", "rdma-port", str(new_rdma_port)))
+        wait_for("the updated RDMA advertisement", lambda: advertised_port() == new_rdma_port)
+        output, _ = client.communicate("GET foo\nquit\n", timeout=10)
+        if client.returncode or output.splitlines()[-1:] != ["value"]:
+            raise RuntimeError("RDMA redirect after port change failed: " + output)
+
+        # An absent key in a migrating slot returns a hostless ASK. SET only
+        # succeeds on the importing primary if the CLI sends ASKING first.
+        expect("OK", tcp(0, "CONFIG", "SET", "cluster-preferred-endpoint-type", "unknown-endpoint"))
+        slot = tcp(0, "CLUSTER", "KEYSLOT", "bar")
+        expect("OK", tcp(1, "CLUSTER", "SETSLOT", slot, "IMPORTING", ids[0]))
+        expect("OK", tcp(0, "CLUSTER", "SETSLOT", slot, "MIGRATING", ids[1]))
+        expect("OK", subprocess.check_output(rdma_cli + ["-3", "SET", "bar", "ask-value"],
+                                             env=env, text=True, timeout=10).strip())
+
+        expect("OK", tcp(1, "CONFIG", "SET", "rdma-port", "0"))
+        wait_for("withdrawal of the RDMA advertisement", lambda: advertised_port() is None)
+        missing = subprocess.run(rdma_cli + ["GET", "foo"], env=env, text=True, timeout=10,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if not missing.returncode or "No usable RDMA endpoint" not in missing.stderr or "MOVED " not in missing.stderr:
+            raise RuntimeError("Expected an RDMA mapping error without TCP fallback: " + missing.stdout + missing.stderr)
+        print("Valkey Over RDMA cluster topology [OK]")
+        return 0
+    except (RuntimeError, ValueError, subprocess.SubprocessError) as err:
+        print("Valkey Over RDMA cluster topology [FAILED]: " + str(err))
+        for _, logfile, logpath in servers:
+            logfile.flush()
+            print_server_log(logpath, "cluster topology")
+        return 1
+    finally:
+        if client is not None and client.poll() is None:
+            client.kill()
+            client.communicate()
+        for svr in servers:
+            stop_server(svr)
+
+
+def test_rdma(ipaddr, cluster_topology=False):
     valkeydir = os.path.dirname(os.path.abspath(__file__)) + "/../.."
     tmpdir = valkeydir + "/tests/rdma/tmp"
     subprocess.Popen("mkdir -p " + tmpdir, shell=True).wait()
@@ -230,6 +336,10 @@ def test_rdma(ipaddr):
         if retval:
             print_server_log(svr_log, "valkey-benchmark")
             return retval
+        if cluster_topology:
+            stop_server(svr)
+            svr = None
+            return test_cluster_topology(svrpath, valkeydir + "/src/valkey-cli", tmpdir, ipaddr)
         return 0
     finally:
         stop_server(svr)
@@ -267,6 +377,8 @@ if __name__ == "__main__":
         formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("-r", "--install-rxe", action='store_true',
         help="install RXE driver and setup RXE device")
+    parser.add_argument("--cluster-topology", action="store_true",
+        help="also test RDMA cluster redirects (requires SHARDS RDMA advertisement support)")
     args = parser.parse_args()
     install_signal_handlers()
 
@@ -292,7 +404,7 @@ if __name__ == "__main__":
             print("Valkey Over RDMA test detect existing RDMA device [FAILED]")
             retval = 1
         else:
-            retval = test_rdma(ipaddr)
+            retval = test_rdma(ipaddr, args.cluster_topology)
             if not retval:
                 print("Valkey Over RDMA test over " + ipaddr + " [OK]")
     except KeyboardInterrupt:

@@ -3,10 +3,9 @@ given by the set of known nodes, the state of the connection we have with such
 nodes, their flags, properties and assigned slots, and so forth.
 
 `CLUSTER NODES` provides all this information, that is, the current cluster
-configuration of the node we are contacting, in a serialization format which
-happens to be exactly the same as the one used by the Valkey Cluster itself in
-order to store on disk the cluster state (however the on disk cluster state
-has a few additional info appended at the end).
+configuration of the node we are contacting, in a serialization format similar
+to the one Valkey Cluster uses to store its state on disk. The on-disk format
+includes additional internal information but does not store RDMA metadata.
 
 Note that normally clients willing to fetch the map between Cluster
 hash slots and node addresses should use [`CLUSTER SLOTS`](cluster-slots.md) instead.
@@ -32,7 +31,7 @@ e7d1eecce10fd6bb5eb35b9f99a514335d9ba9ca 127.0.0.1:30001@31001,hostname1 myself,
 Each line is composed of the following fields:
 
 ```
-<id> <ip:port@cport[,hostname]> <flags> <master> <ping-sent> <pong-recv> <config-epoch> <link-state> <slot> <slot> ... <slot>
+<id> <ip:port@cport[,hostname[,rdma-endpoint=<ip>,rdma-port=<port>]]> <flags> <master> <ping-sent> <pong-recv> <config-epoch> <link-state> <slot> <slot> ... <slot>
 ```
 
 The meaning of each field is the following:
@@ -43,7 +42,8 @@ The meaning of each field is the following:
    Note that `ip` can be an IPv6 address, which can contain multiple colons.
    Here, an IPv6 address is *not* enclosed in square brackets as it would be in other contexts such as URIs.
    To properly split the `ip:port@cport` into `ip` and `port@cport`, you need to locate the *last* colon.
-3. `hostname`: A human readable string that can be configured via the `cluster-annouce-hostname` setting. The max length of the string is 256 characters, excluding the null terminator. The name can contain ASCII alphanumeric characters, '-', and '.' only.
+3. `hostname`: A human readable string that can be configured via the `cluster-announce-hostname` setting. The max length of the string is 256 characters, excluding the null terminator. The name can contain ASCII alphanumeric characters, '-', and '.' only.
+4. `rdma-endpoint` and `rdma-port`: Optional comma-separated attributes in the address token, containing the announced numeric IP and positive decimal port for RDMA. Both are present only when the responding server has an active RDMA listener and the listed node advertises RDMA. If there is no hostname, its position is left empty (`ip:port@cport,,rdma-endpoint=...`). Split the token at the first comma before parsing `ip:port@cport`.
 5. `flags`: A list of comma separated flags: `myself`, `master`, `slave`, `fail?`, `fail`, `handshake`, `noaddr`, `nofailover`, `noflags`. Flags are explained below.
 6. `master`: If the node is a replica, and the primary is known, the primary node ID, otherwise the "-" character.
 7. `ping-sent`: Unix time at which the currently active ping was sent, or zero if there are no pending pings, in milliseconds.

@@ -2633,6 +2633,16 @@ static int isValidAnnouncedIp(char *val, const char **err) {
     return 1;
 }
 
+static int isValidAnnouncedRdmaIp(char *val, const char **err) {
+    size_t len = sdslen(val);
+    if (len == 0) return 1;
+    if (len >= NET_IP_STR_LEN || strlen(val) != len || !clusterIsValidRdmaIp(val)) {
+        *err = "cluster-announce-rdma-ip must be a usable numeric IPv4 or IPv6 address";
+        return 0;
+    }
+    return 1;
+}
+
 static int isValidPrioritySubnets(char *val, const char **err) {
     return validatePrioritySubnets(val, err) == C_OK;
 }
@@ -2983,6 +2993,12 @@ static int updateClusterIp(const char **err) {
     return 1;
 }
 
+static int updateClusterRdmaIp(const char **err) {
+    UNUSED(err);
+    clearCachedClusterSlotsResponse();
+    return 1;
+}
+
 int updateClusterClientIpV4(const char **err) {
     UNUSED(err);
     clusterUpdateMyselfClientIpV4();
@@ -3295,7 +3311,10 @@ static int applyRdmaBind(const char **err) {
     rdma_listener->bindaddr_count = server.rdma_ctx_config.bindaddr_count;
     rdma_listener->port = server.rdma_ctx_config.port;
     rdma_listener->ct = connectionByType(CONN_TYPE_RDMA);
+    rdma_listener->priv = &server.rdma_ctx_config;
+    clearCachedClusterSlotsResponse();
     if (changeListener(rdma_listener) == C_ERR) {
+        connCloseListener(rdma_listener);
         *err = "Failed to bind to specified addresses for RDMA.";
         return 0;
     }
@@ -3315,7 +3334,10 @@ static int updateRdmaPort(const char **err) {
     listener->bindaddr_count = server.rdma_ctx_config.bindaddr_count;
     listener->port = server.rdma_ctx_config.port;
     listener->ct = connectionByType(CONN_TYPE_RDMA);
+    listener->priv = &server.rdma_ctx_config;
+    clearCachedClusterSlotsResponse();
     if (changeListener(listener) == C_ERR) {
+        connCloseListener(listener);
         *err = "Unable to listen on this port for RDMA. Check server logs.";
         return 0;
     }
@@ -3591,6 +3613,7 @@ standardConfig static_configs[] = {
     createStringConfig("replica-announce-ip", "slave-announce-ip", MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.replica_announce_ip, NULL, NULL, NULL),
     createStringConfig("primaryuser", "masteruser", MODIFIABLE_CONFIG | SENSITIVE_CONFIG, EMPTY_STRING_IS_NULL, server.primary_user, NULL, NULL, NULL),
     createStringConfig("cluster-announce-ip", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.cluster_announce_ip, NULL, isValidAnnouncedIp, updateClusterIp),
+    createStringConfig("cluster-announce-rdma-ip", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.cluster_announce_rdma_ip, NULL, isValidAnnouncedRdmaIp, updateClusterRdmaIp),
     createStringConfig("cluster-announce-client-ipv4", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.cluster_announce_client_ipv4, NULL, isValidIpV4, updateClusterClientIpV4),
     createStringConfig("cluster-announce-client-ipv6", NULL, MODIFIABLE_CONFIG, EMPTY_STRING_IS_NULL, server.cluster_announce_client_ipv6, NULL, isValidIpV6, updateClusterClientIpV6),
     createStringConfig("cluster-config-file", NULL, IMMUTABLE_CONFIG, ALLOW_EMPTY_STRING, server.cluster_configfile, "nodes.conf", isValidClusterConfigFile, NULL),

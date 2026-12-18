@@ -23,6 +23,7 @@ The following networking metadata may be returned:
 * `ip`: When the preferred endpoint is not set to IP.
 * `hostname`: When a node has an announced hostname but the primary endpoint is not set to hostname.
 * `availability-zone`: When the node has a non-empty `availability-zone` configuration value. This key is omitted when the value is empty.
+* `rdma-endpoint` and `rdma-port`: The announced numeric IP address (string) and positive integer listener port for RDMA. Both keys are present only when the responding server has an active RDMA listener and the listed node advertises RDMA. These keys do not change the preferred TCP/TLS endpoint or port.
 
 ## Nested Result Array
 Each nested result is:
@@ -37,7 +38,7 @@ Each nested result is:
 Each result includes all active replicas of the primary instance
 for the listed slot range. Failed replicas are not returned.
 
-The command response is deterministic across all nodes in a cluster, which means that if two nodes return the same response they have the same view of the cluster.
+The command response is deterministic for nodes with the same view of the cluster and the same local RDMA listener state.
 Primaries are ordered by the slots they serve and then replicas are ordered lexicographically by the node-id they were assigned by the cluster. 
 The third nested reply is guaranteed to be the networking information of the primary instance for the slot range.
 All networking information after the third nested reply are replicas of the primary.

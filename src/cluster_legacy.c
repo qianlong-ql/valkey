@@ -2228,6 +2228,10 @@ clusterNode *createClusterNode(char *nodename, int flags) {
     node->inbound_link = NULL;
     node->inbound_link_freed_time = node->ctime;
     memset(node->ip, 0, sizeof(node->ip));
+#ifdef USE_RDMA
+    node->rdma_ip[0] = '\0';
+    node->rdma_port = 0;
+#endif
     node->announce_client_ipv4 = sdsempty();
     node->announce_client_ipv6 = sdsempty();
     node->hostname = sdsempty();
@@ -3795,6 +3799,22 @@ static uint32_t writePingExtensions(clusterMsg *hdr, int gossipcount) {
     extensions +=
         writeSdsPingExtIfNonempty(&totlen, &cursor, CLUSTERMSG_EXT_TYPE_AVAILABILITY_ZONE, myself->availability_zone);
 
+#ifdef USE_RDMA
+    /* Omitting the extension withdraws a previously announced endpoint. */
+    int rdma_port;
+    const char *rdma_ip = clusterNodeRdmaEndpoint(myself, &rdma_port);
+    if (rdma_ip) {
+        uint32_t size = getAlignedPingExtSize(sizeof(clusterMsgPingExtRdmaEndpoint));
+        if (cursor != NULL) {
+            clusterMsgPingExtRdmaEndpoint *ext = preparePingExt(cursor, CLUSTERMSG_EXT_TYPE_RDMA_ENDPOINT, size);
+            ext->port = htons(rdma_port);
+            valkey_strlcpy(ext->ip, rdma_ip, sizeof(ext->ip));
+            cursor = getNextPingExt(cursor);
+        }
+        totlen += size;
+        extensions++;
+    }
+#endif
 
     /* Gossip forgotten nodes */
     if (dictSize(server.cluster->nodes_black_list) > 0) {
@@ -3918,6 +3938,10 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
     int ext_clienttlsport = 0;
     char *ext_shardid = NULL;
     unsigned int ext_replica_priority = 0;
+#ifdef USE_RDMA
+    const char *rdma_ip = "";
+    uint16_t rdma_port = 0;
+#endif
     uint16_t extensions = ntohs(hdr->extensions);
     /* Loop through all the extensions and process them */
     clusterMsgPingExt *ext = getInitialPingExt(hdr, ntohs(hdr->count));
@@ -3989,6 +4013,17 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
         } else if (type == CLUSTERMSG_EXT_TYPE_REPLICA_PRIORITY) {
             clusterMsgPingExtReplicaPriority *priority_ext = (clusterMsgPingExtReplicaPriority *)&(ext->ext[0].replica_priority);
             ext_replica_priority = ntohl(priority_ext->replica_priority);
+        } else if (type == CLUSTERMSG_EXT_TYPE_RDMA_ENDPOINT) {
+#ifdef USE_RDMA
+            if (getPingExtLength(ext) == getAlignedPingExtSize(sizeof(clusterMsgPingExtRdmaEndpoint))) {
+                const clusterMsgPingExtRdmaEndpoint *endpoint = &ext->ext[0].rdma_endpoint;
+                if (endpoint->port && memchr(endpoint->ip, '\0', sizeof(endpoint->ip)) &&
+                    clusterIsValidRdmaIp(endpoint->ip)) {
+                    rdma_ip = endpoint->ip;
+                    rdma_port = ntohs(endpoint->port);
+                }
+            }
+#endif
         } else {
             /* Unknown type, we will ignore it but log what happened. */
             serverLog(LL_WARNING, "Received unknown extension type %d", type);
@@ -4008,6 +4043,15 @@ int clusterProcessPingExtensions(clusterMsg *hdr, clusterLink *link) {
     updateAnnouncedClientPort(sender, ext_clientport);
     updateAnnouncedClientTlsPort(sender, ext_clienttlsport);
     updateAvailabilityZone(sender, ext_availability_zone);
+#ifdef USE_RDMA
+    /* RDMA addresses are not persisted or propagated by third-party gossip. */
+    if (sender != myself && !nodeInHandshake(sender) && !memcmp(sender->name, hdr->sender, CLUSTER_NAMELEN) &&
+        (rdma_port != sender->rdma_port || strcmp(rdma_ip, sender->rdma_ip) != 0)) {
+        sender->rdma_port = rdma_port;
+        valkey_strlcpy(sender->rdma_ip, rdma_ip, sizeof(sender->rdma_ip));
+        clearCachedClusterSlotsResponse();
+    }
+#endif
     /* Apply the sender's replica priority. ext_replica_priority defaults to 0,
      * so a node that doesn't advertise the extension (old version, reverted to
      * the default, or simply set to 0) is consistently treated as priority 0. */
@@ -4171,6 +4215,7 @@ int clusterIsValidPacket(clusterLink *link) {
 
         /* If there is extension data, which doesn't have a fixed length,
          * loop through them and validate the length of it now. */
+        if (extensions && !(msg->mflags[0] & CLUSTERMSG_FLAG0_EXT_DATA)) return 0;
         if (msg->mflags[0] & CLUSTERMSG_FLAG0_EXT_DATA) {
             clusterMsgPingExt *ext = getInitialPingExt(msg, count);
             while (extensions--) {
@@ -7873,11 +7918,11 @@ sds representSlotInfo(sds ci, uint16_t *slot_info_pairs, int slot_info_pairs_cou
 /* Generate a csv-alike representation of the specified cluster node.
  * See clusterGenNodesDescription() top comment for more information.
  *
- * If a client is provided, we're creating a reply to the CLUSTER NODES command.
- * If client is NULL, we are creating the content of nodes.conf.
+ * If a client is provided, we're creating a command reply. Only CLUSTER NODES
+ * includes the RDMA endpoint. If client is NULL, generate the nodes.conf format.
  *
  * The function returns the string representation as an SDS string. */
-sds clusterGenNodeDescription(client *c, clusterNode *node, int tls_primary) {
+sds clusterGenNodeDescription(client *c, clusterNode *node, int tls_primary, bool include_rdma) {
     int j, start;
     sds ci;
     int port = clusterNodeClientPort(node, tls_primary, c);
@@ -7903,6 +7948,13 @@ sds clusterGenNodeDescription(client *c, clusterNode *node, int tls_primary) {
                 ci = sdscatfmt(ci, ",%s=", auxFieldHandlers[i].field);
                 ci = auxFieldHandlers[i].getter(node, ci);
             }
+        }
+    } else if (include_rdma) {
+        int rdma_port;
+        const char *rdma_endpoint = clusterNodeRdmaEndpoint(node, &rdma_port);
+        if (rdma_endpoint) {
+            if (sdslen(node->hostname) == 0) ci = sdscatlen(ci, ",", 1);
+            ci = sdscatfmt(ci, ",rdma-endpoint=%s,rdma-port=%i", rdma_endpoint, rdma_port);
         }
     }
 
@@ -8036,7 +8088,7 @@ sds clusterGenNodesDescription(client *c, int filter, int tls_primary) {
         clusterNode *node = dictGetVal(de);
 
         if (node->flags & filter) continue;
-        ni = clusterGenNodeDescription(c, node, tls_primary);
+        ni = clusterGenNodeDescription(c, node, tls_primary, true);
         ci = sdscatsds(ci, ni);
         sdsfree(ni);
         ci = sdscatlen(ci, "\n", 1);
@@ -8211,6 +8263,16 @@ void addNodeDetailsToShardReply(client *c, clusterNode *node) {
         addReplyBulkCString(c, "tls-port");
         addReplyLongLong(c, clusterNodeClientPort(node, true, c));
         reply_count++;
+    }
+
+    int rdma_port;
+    const char *rdma_endpoint = clusterNodeRdmaEndpoint(node, &rdma_port);
+    if (rdma_endpoint) {
+        addReplyBulkCString(c, "rdma-endpoint");
+        addReplyBulkCString(c, rdma_endpoint);
+        addReplyBulkCString(c, "rdma-port");
+        addReplyLongLong(c, rdma_port);
+        reply_count += 2;
     }
 
     addReplyBulkCString(c, "ip");
@@ -8603,6 +8665,47 @@ char *clusterNodeIp(clusterNode *node, client *c) {
         if (sdslen(node->announce_client_ipv4) != 0) return node->announce_client_ipv4;
     }
     return node->ip;
+}
+
+/* Restrict RDMA announcements to numeric unicast addresses. In particular, a
+ * wildcard listener address is not a destination clients can connect to. */
+bool clusterIsValidRdmaIp(const char *ip) {
+    struct in_addr ip4;
+    struct in6_addr ip6;
+    if (inet_pton(AF_INET, ip, &ip4) != 1) {
+        if (inet_pton(AF_INET6, ip, &ip6) != 1) return false;
+        if (!IN6_IS_ADDR_V4MAPPED(&ip6)) {
+            return !IN6_IS_ADDR_UNSPECIFIED(&ip6) && !IN6_IS_ADDR_MULTICAST(&ip6) && !IN6_IS_ADDR_LINKLOCAL(&ip6);
+        }
+        memcpy(&ip4, &ip6.s6_addr[12], sizeof(ip4));
+    }
+    uint32_t addr = ntohl(ip4.s_addr);
+    return addr != INADDR_ANY && addr != INADDR_BROADCAST && !IN_MULTICAST(addr);
+}
+
+/* Use the actual local listener, and only trust remote endpoints learned from
+ * that node's own heartbeat. The RDMA endpoint is independent of TCP/TLS
+ * client address overrides and the preferred endpoint type. */
+const char *clusterNodeRdmaEndpoint(clusterNode *node, int *port) {
+#ifdef USE_RDMA
+    const connListener *listener = &server.listeners[CONN_TYPE_RDMA];
+    if (!listener->ct || listener->count == 0 || listener->port <= 0) return NULL;
+
+    if (node == myself) {
+        const char *ip = server.cluster_announce_rdma_ip ? server.cluster_announce_rdma_ip : myself->ip;
+        if (!clusterIsValidRdmaIp(ip)) return NULL;
+        *port = listener->port;
+        return ip;
+    }
+    if (node->rdma_port && !clusterNodePending(node)) {
+        *port = node->rdma_port;
+        return node->rdma_ip;
+    }
+#else
+    UNUSED(node);
+    UNUSED(port);
+#endif
+    return NULL;
 }
 
 int clusterNodeIsReplica(clusterNode *node) {

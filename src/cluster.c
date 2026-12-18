@@ -982,7 +982,7 @@ void clusterCommand(client *c) {
         /* Report TLS ports to TLS client, and report non-TLS port to non-TLS client. */
         addReplyArrayLen(c, clusterNodeNumReplicas(n));
         for (j = 0; j < clusterNodeNumReplicas(n); j++) {
-            sds ni = clusterGenNodeDescription(c, clusterNodeGetReplica(n, j), shouldReturnTlsInfo());
+            sds ni = clusterGenNodeDescription(c, clusterNodeGetReplica(n, j), shouldReturnTlsInfo(), false);
             addReplyBulkCString(c, ni);
             sdsfree(ni);
         }
@@ -1481,6 +1481,10 @@ void addNodeToNodeReply(client *c, clusterNode *node) {
         length++;
     }
 
+    int rdma_port;
+    const char *rdma_endpoint = clusterNodeRdmaEndpoint(node, &rdma_port);
+    if (rdma_endpoint) length += 2;
+
     addReplyMapLen(c, length);
 
     if (server.cluster_preferred_endpoint_type != CLUSTER_ENDPOINT_TYPE_IP) {
@@ -1499,6 +1503,14 @@ void addNodeToNodeReply(client *c, clusterNode *node) {
         addReplyBulkCString(c, "availability-zone");
         addReplyBulkCString(c, node->availability_zone);
         length--;
+    }
+
+    if (rdma_endpoint) {
+        addReplyBulkCString(c, "rdma-endpoint");
+        addReplyBulkCString(c, rdma_endpoint);
+        addReplyBulkCString(c, "rdma-port");
+        addReplyLongLong(c, rdma_port);
+        length -= 2;
     }
 
     serverAssert(length == 0);

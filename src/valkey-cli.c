@@ -172,6 +172,8 @@
 #define CC_FORCE (1 << 0) /* Re-connect if already connected. */
 #define CC_QUIET (1 << 1) /* Don't log connecting errors. */
 
+#define CLI_RDMA_MAX_REDIRECTS 5
+
 /* DNS lookup */
 #define NET_IP_STR_LEN 46 /* INET6_ADDRSTRLEN is 46 */
 
@@ -296,6 +298,15 @@ static struct config {
     int prefer_ipv6; /* Prefer IPv6 over IPv4 on DNS lookup. */
 } config;
 
+/* Only used by --rdma -c. Keep conn_info as the seed; the connected RDMA
+ * address is in context->tcp and may differ from the logical redirect host. */
+static dict *clusterRdmaEndpoints;
+static sds clusterRdmaHost;
+
+static int cliRdmaClusterMode(void) {
+    return config.ct == VALKEY_CONN_RDMA && config.cluster_mode;
+}
+
 /* User preferences. */
 static struct pref {
     int hints;
@@ -326,7 +337,11 @@ static void cliRefreshPrompt(void) {
         prompt = sdscatfmt(prompt, "valkey %s", config.conn_info.hostip);
     } else {
         char addr[256];
-        formatAddr(addr, sizeof(addr), config.conn_info.hostip, config.conn_info.hostport);
+        if (cliRdmaClusterMode() && context) {
+            formatAddr(addr, sizeof(addr), context->tcp.host, context->tcp.port);
+        } else {
+            formatAddr(addr, sizeof(addr), config.conn_info.hostip, config.conn_info.hostport);
+        }
         prompt = sdscatlen(prompt, addr, strlen(addr));
     }
 
@@ -1625,6 +1640,7 @@ static int cliSwitchProto(void) {
         char *key = reply->element[i]->str;
         if (!strcmp(key, "version")) {
             assert(reply->element[i + 1]->type == VALKEY_REPLY_STRING);
+            sdsfree(config.server_version);
             config.server_version = sdsnew(reply->element[i + 1]->str);
         }
     }
@@ -1639,67 +1655,289 @@ static void resetConfig(void) {
     config.pubsub_mode = 0;
 }
 
+typedef struct cliRdmaEndpoint {
+    int port;
+    char host[];
+} cliRdmaEndpoint;
+
+static void cliFreeRdmaEndpointEntry(void *entry) {
+    dictEntry *de = entry;
+    sdsfree(dictGetKey(de));
+    zfree(dictGetVal(de));
+    zfree(de);
+}
+
+static dictType cliRdmaEndpointDictType = {
+    .entryGetKey = dictEntryGetKey,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = cliFreeRdmaEndpointEntry,
+};
+
+static void cliClearRdmaTopology(void) {
+    if (clusterRdmaEndpoints) dictRelease(clusterRdmaEndpoints);
+    clusterRdmaEndpoints = NULL;
+    sdsfree(clusterRdmaHost);
+    clusterRdmaHost = NULL;
+}
+
+/* RESP2 represents each SHARDS map as a flat array of key/value pairs. */
+static const valkeyReply *cliShardsField(const valkeyReply *map, const char *name) {
+    if ((map->type != VALKEY_REPLY_ARRAY && map->type != VALKEY_REPLY_MAP) || map->elements % 2) return NULL;
+    size_t len = strlen(name);
+    for (size_t i = 0; i < map->elements; i += 2) {
+        const valkeyReply *key = map->element[i];
+        if (key->type == VALKEY_REPLY_STRING && key->len == len && !memcmp(key->str, name, len))
+            return map->element[i + 1];
+    }
+    return NULL;
+}
+
+static const char *cliShardsHost(const valkeyReply *field) {
+    if (!field || field->type != VALKEY_REPLY_STRING || !field->len || strlen(field->str) != field->len ||
+        !strcmp(field->str, "?") || strpbrk(field->str, " \t\r\n"))
+        return NULL;
+    return field->str;
+}
+
+static int cliShardsPort(const valkeyReply *field) {
+    if (!field || field->type != VALKEY_REPLY_INTEGER || field->integer < 1 || field->integer > 65535) return 0;
+    return field->integer;
+}
+
+static sds cliRdmaEndpointKey(const char *host, int port) {
+    size_t len = strlen(host);
+    if (len > 2 && host[0] == '[' && host[len - 1] == ']') {
+        host++;
+        len -= 2;
+    }
+    sds key = sdscatfmt(sdsnewlen(host, len), ":%i", port);
+    sdstolower(key);
+    return key;
+}
+
+static void cliAddRdmaAlias(dict *endpoints, const char *host, int port, const char *rdma_host, int rdma_port) {
+    sds key = cliRdmaEndpointKey(host, port);
+    dictEntry *entry = dictFind(endpoints, key);
+    if (entry) {
+        cliRdmaEndpoint *old = dictGetVal(entry);
+        if (old && (!rdma_host || !rdma_port || old->port != rdma_port || strcasecmp(old->host, rdma_host))) {
+            /* Do not route an ambiguous standard endpoint to an arbitrary node. */
+            zfree(old);
+            dictSetVal(endpoints, entry, NULL);
+        }
+        sdsfree(key);
+        return;
+    }
+    cliRdmaEndpoint *endpoint = NULL;
+    if (rdma_host && rdma_port) {
+        size_t len = strlen(rdma_host);
+        endpoint = zmalloc(sizeof(*endpoint) + len + 1);
+        endpoint->port = rdma_port;
+        memcpy(endpoint->host, rdma_host, len + 1);
+    }
+    dictAdd(endpoints, key, endpoint);
+}
+
+/* Use the authenticated RDMA connection, not the standard ports advertised
+ * for redirects. Replace the snapshot rather than keeping withdrawn aliases. */
+static int cliRefreshRdmaTopology(void) {
+    void *response = NULL;
+    if (valkeyAppendCommand(context, "CLUSTER SHARDS") == VALKEY_OK) {
+        while (valkeyGetReply(context, &response) == VALKEY_OK && response) {
+            int type = ((valkeyReply *)response)->type;
+            if (type != VALKEY_REPLY_PUSH && type != VALKEY_REPLY_ATTR) break;
+            freeReplyObject(response);
+            response = NULL;
+        }
+    }
+    valkeyReply *reply = response;
+    if (!reply) {
+        fprintf(stderr, "CLUSTER SHARDS failed while discovering RDMA endpoints: %s\n", context->errstr);
+        return VALKEY_ERR;
+    }
+    if (reply->type != VALKEY_REPLY_ARRAY) {
+        fprintf(stderr, "CLUSTER SHARDS failed while discovering RDMA endpoints: %s\n",
+                reply->type == VALKEY_REPLY_ERROR ? reply->str : "unexpected reply");
+        freeReplyObject(reply);
+        return VALKEY_ERR;
+    }
+
+    dict *endpoints = dictCreate(&cliRdmaEndpointDictType);
+    const char *source_host = NULL;
+    int ambiguous_source = 0;
+    int advertised = 0;
+    for (size_t i = 0; i < reply->elements; i++) {
+        const valkeyReply *nodes = cliShardsField(reply->element[i], "nodes");
+        if (!nodes || nodes->type != VALKEY_REPLY_ARRAY) continue;
+        for (size_t j = 0; j < nodes->elements; j++) {
+            const valkeyReply *node = nodes->element[j];
+            const char *hosts[] = {cliShardsHost(cliShardsField(node, "endpoint")),
+                                   cliShardsHost(cliShardsField(node, "ip")),
+                                   cliShardsHost(cliShardsField(node, "hostname"))};
+            int port = cliShardsPort(cliShardsField(node, "port"));
+            int tls_port = cliShardsPort(cliShardsField(node, "tls-port"));
+            const char *rdma_host = cliShardsHost(cliShardsField(node, "rdma-endpoint"));
+            int rdma_port = cliShardsPort(cliShardsField(node, "rdma-port"));
+            if (rdma_host && rdma_port) advertised = 1;
+            for (size_t h = 0; h < sizeof(hosts) / sizeof(*hosts); h++) {
+                if (!hosts[h]) continue;
+                /* A node with no TCP listener can emit a redirect to port 0. */
+                cliAddRdmaAlias(endpoints, hosts[h], port, rdma_host, rdma_port);
+                if (tls_port) cliAddRdmaAlias(endpoints, hosts[h], tls_port, rdma_host, rdma_port);
+            }
+            /* A hostless redirect inherits the current logical host. On the
+             * seed, recover it from the advertised RDMA pair when possible. */
+            if (!clusterRdmaHost && rdma_host && rdma_port == context->tcp.port &&
+                !strcasecmp(rdma_host, context->tcp.host)) {
+                const char *host = hosts[0] ? hosts[0] : (hosts[1] ? hosts[1] : hosts[2]);
+                if (host) {
+                    if (source_host && strcasecmp(source_host, host)) ambiguous_source = 1;
+                    source_host = host;
+                }
+            }
+        }
+    }
+    if (!clusterRdmaHost && source_host && !ambiguous_source) clusterRdmaHost = sdsnew(source_host);
+    freeReplyObject(reply);
+    if (clusterRdmaEndpoints) dictRelease(clusterRdmaEndpoints);
+    clusterRdmaEndpoints = endpoints;
+    if (!advertised) {
+        fprintf(stderr, "CLUSTER SHARDS did not advertise any usable RDMA endpoint (rdma-endpoint and rdma-port)\n");
+        return VALKEY_ERR;
+    }
+    return VALKEY_OK;
+}
+
+static valkeyContext *cliOpenConnection(const char *host, int port, int flags) {
+    valkeyContext *ctx = valkeyConnectWrapper(config.ct, host, port, config.connect_timeout, 0, config.mptcp);
+    if (!ctx) {
+        if (!(flags & CC_QUIET)) fprintf(stderr, "Could not allocate a Valkey connection\n");
+        return NULL;
+    }
+    if (!ctx->err && config.tls) {
+        const char *err = NULL;
+        if (cliSecureConnection(ctx, config.sslconfig, &err) == VALKEY_ERR && err) {
+            fprintf(stderr, "Could not negotiate a TLS connection: %s\n", err);
+            valkeyFree(ctx);
+            return NULL;
+        }
+    }
+    if (!ctx->err) return ctx;
+
+    if (!(flags & CC_QUIET)) {
+        fprintf(stderr, "Could not connect to Valkey at ");
+        if (config.ct != VALKEY_CONN_UNIX || (config.cluster_mode && config.cluster_reissue_command)) {
+            fprintf(stderr, "%s:%d: %s\n", host, port, ctx->errstr);
+        } else {
+            fprintf(stderr, "%s: %s\n", host, ctx->errstr);
+        }
+    }
+    valkeyFree(ctx);
+    return NULL;
+}
+
+static int cliSetupConnection(void) {
+    /* Keep alive during long-running commands and detect real socket errors. */
+    anetKeepAlive(NULL, context->fd, CLI_KEEPALIVE_INTERVAL);
+    config.current_resp3 = 0;
+    if (cliAuth(context, config.conn_info.user, config.conn_info.auth) != VALKEY_OK) return VALKEY_ERR;
+    if (cliSelect(&config, context) != VALKEY_OK) return VALKEY_ERR;
+    if (cliSwitchProto() != VALKEY_OK) return VALKEY_ERR;
+    return VALKEY_OK;
+}
+
 /* Connect to the server. It is possible to pass certain flags to the function:
  *      CC_FORCE: The connection is performed even if there is already
  *                a connected socket.
  *      CC_QUIET: Don't print errors if connection fails. */
 static int cliConnect(int flags) {
     if (context == NULL || flags & CC_FORCE) {
+        int reconnecting = context != NULL;
         resetConfig();
-        if (context != NULL) {
-            valkeyFree(context);
-            resetConfig();
-            cliRefreshPrompt();
-        }
+        valkeyFree(context);
+        context = NULL;
+        if (cliRdmaClusterMode()) cliClearRdmaTopology();
+        if (reconnecting) cliRefreshPrompt();
+        context = cliOpenConnection(config.conn_info.hostip, config.conn_info.hostport, flags);
+        if (!context) return VALKEY_ERR;
 
-        context = valkeyConnectWrapper(config.ct, config.conn_info.hostip, config.conn_info.hostport, config.connect_timeout, 0, config.mptcp);
-
-        if (!context->err && config.tls) {
-            const char *err = NULL;
-            if (cliSecureConnection(context, config.sslconfig, &err) == VALKEY_ERR && err) {
-                fprintf(stderr, "Could not negotiate a TLS connection: %s\n", err);
-                valkeyFree(context);
-                context = NULL;
-                return VALKEY_ERR;
-            }
-        }
-
-        if (context->err) {
-            if (!(flags & CC_QUIET)) {
-                fprintf(stderr, "Could not connect to Valkey at ");
-                if (config.ct != VALKEY_CONN_UNIX || (config.cluster_mode && config.cluster_reissue_command)) {
-                    fprintf(stderr, "%s:%d: %s\n", config.conn_info.hostip, config.conn_info.hostport, context->errstr);
-                } else {
-                    fprintf(stderr, "%s: %s\n", config.conn_info.hostip, context->errstr);
-                }
-            }
+        int status = cliSetupConnection();
+        if (cliRdmaClusterMode() && (status != VALKEY_OK || cliRefreshRdmaTopology() != VALKEY_OK)) {
             valkeyFree(context);
             context = NULL;
             return VALKEY_ERR;
         }
-
-
-        /* Set aggressive KEEP_ALIVE socket option in the server context socket
-         * in order to prevent timeouts caused by the execution of long
-         * commands. At the same time this improves the detection of real
-         * errors. */
-        anetKeepAlive(NULL, context->fd, CLI_KEEPALIVE_INTERVAL);
-
-        /* State of the current connection. */
-        config.current_resp3 = 0;
-
-        /* Do AUTH, select the right DB, switch to RESP3 if needed. */
-        if (cliAuth(context, config.conn_info.user, config.conn_info.auth) != VALKEY_OK) return VALKEY_ERR;
-        if (cliSelect(&config, context) != VALKEY_OK) return VALKEY_ERR;
-        if (cliSwitchProto() != VALKEY_OK) return VALKEY_ERR;
+        if (status != VALKEY_OK) return VALKEY_ERR;
     }
 
-    /* Set a PUSH handler if configured to do so. */
-    if (config.push_output) {
-        valkeySetPushCallback(context, cliPushHandler);
-    }
-
+    if (config.push_output) valkeySetPushCallback(context, cliPushHandler);
     return VALKEY_OK;
+}
+
+/* Follow only an explicit server redirect. Keep its reply intact and the
+ * source connection open until a mapped RDMA target can be connected. */
+static int cliFollowRdmaRedirect(int refresh) {
+    const char *reply = config.last_reply->str;
+    int asking = !strncmp(reply, "ASK ", 4);
+    const char *slot_start = reply + (asking ? 4 : 6);
+    const char *space = strchr(slot_start, ' ');
+    /* Upstream emits host:port, including unbracketed IPv6 and :port. */
+    const char *colon = space ? strrchr(space + 1, ':') : NULL;
+    long long slot, port;
+    if (!colon || !string2ll(slot_start, space - slot_start, &slot) || slot < 0 || slot >= CLUSTER_MANAGER_SLOTS ||
+        !string2ll(colon + 1, strlen(colon + 1), &port) || port < 0 || port > 65535) {
+        fprintf(stderr, "Invalid RDMA cluster redirect: %s\n", reply);
+        return VALKEY_ERR;
+    }
+
+    sds host = colon == space + 1 ? NULL : sdsnewlen(space + 1, colon - space - 1);
+    int refreshed = 0;
+    int result = VALKEY_ERR;
+    while (1) {
+        if (refresh) {
+            if (cliRefreshRdmaTopology() != VALKEY_OK) break;
+            refreshed = 1;
+        }
+        const char *target_host = host ? host : (clusterRdmaHost ? clusterRdmaHost : context->tcp.host);
+        sds key = cliRdmaEndpointKey(target_host, port);
+        const cliRdmaEndpoint *endpoint = dictFetchValue(clusterRdmaEndpoints, key);
+        sdsfree(key);
+        if (endpoint) {
+            valkeyContext *target = cliOpenConnection(endpoint->host, endpoint->port, refreshed ? 0 : CC_QUIET);
+            if (target) {
+                sds logical_host = sdsnew(target_host);
+                valkeyFree(context);
+                context = target;
+                resetConfig();
+                if (cliSetupConnection() != VALKEY_OK) {
+                    valkeyFree(context);
+                    context = NULL;
+                    sdsfree(logical_host);
+                    break;
+                }
+                if (config.push_output) valkeySetPushCallback(context, cliPushHandler);
+                sdsfree(clusterRdmaHost);
+                clusterRdmaHost = logical_host;
+                config.cluster_send_asking = asking;
+                cliRefreshPrompt();
+                if (config.interactive) {
+                    char addr[256];
+                    formatAddr(addr, sizeof(addr), endpoint->host, endpoint->port);
+                    printf("-> Redirected to slot [%lld] at RDMA endpoint %s\n", slot, addr);
+                }
+                result = VALKEY_OK;
+                break;
+            }
+        } else if (refreshed) {
+            fprintf(stderr, "No usable RDMA endpoint advertised for redirect host %s, port %lld\n", target_host, port);
+        }
+        if (refreshed) break;
+        refresh = 1;
+    }
+    if (result != VALKEY_OK) fprintf(stderr, "Could not follow RDMA cluster redirect: %s\n", reply);
+    sdsfree(host);
+    return result;
 }
 
 /* In cluster, if server replies ASK, we will redirect to a different node.
@@ -2167,7 +2405,7 @@ static void cliPushHandler(void *privdata, void *reply) {
     sdsfree(out);
 }
 
-static int cliReadReply(int output_raw_strings) {
+static int cliReadReplyInternal(int output_raw_strings, int follow_rdma_redirects) {
     void *_reply;
     valkeyReply *reply;
     sds out = NULL;
@@ -2199,6 +2437,9 @@ static int cliReadReply(int output_raw_strings) {
             return VALKEY_OK;
         }
         if (config.interactive) {
+            /* RDMA failures are not always reported as socket I/O or EOF.
+             * Return without replaying; the next command can reconnect. */
+            if (cliRdmaClusterMode()) return VALKEY_ERR;
             /* Filter cases where we should reconnect */
             if (context->err == VALKEY_ERR_IO && (errno == ECONNRESET || errno == EPIPE)) return VALKEY_ERR;
             if (context->err == VALKEY_ERR_EOF) return VALKEY_ERR;
@@ -2213,9 +2454,15 @@ static int cliReadReply(int output_raw_strings) {
     config.last_cmd_type = reply->type;
 
     /* Check if we need to connect to a different node and reissue the
-     * request. */
+     * request. Do not move an RDMA transaction or active subscription to a
+     * new connection. In those states, report the original error. */
     if (config.cluster_mode && reply->type == VALKEY_REPLY_ERROR &&
-        (!strncmp(reply->str, "MOVED ", 6) || !strncmp(reply->str, "ASK ", 4))) {
+        (!strncmp(reply->str, "MOVED ", 6) || !strncmp(reply->str, "ASK ", 4)) &&
+        (!cliRdmaClusterMode() || (follow_rdma_redirects && !config.in_multi && !config.pubsub_mode))) {
+        if (cliRdmaClusterMode()) {
+            config.cluster_reissue_command = 1;
+            return VALKEY_OK;
+        }
         char *p = reply->str, *s;
         int slot;
 
@@ -2259,6 +2506,10 @@ static int cliReadReply(int output_raw_strings) {
         sdsfree(out);
     }
     return VALKEY_OK;
+}
+
+static int cliReadReply(int output_raw_strings) {
+    return cliReadReplyInternal(output_raw_strings, 0);
 }
 
 /* Helper method to handle pubsub subscription/unsubscription. */
@@ -2355,7 +2606,12 @@ static void cliWaitForMessagesOrStdin(void) {
     cliRestoreTTY();
 }
 
-static int cliSendCommand(int argc, char **argv, long repeat) {
+typedef struct cliRdmaRetry {
+    long remaining;
+    int redirects;
+} cliRdmaRetry;
+
+static int cliSendCommand(int argc, char **argv, long repeat, cliRdmaRetry *rdma_retry) {
     char *command = argv[0];
     size_t *argvlen;
     int j, output_raw;
@@ -2453,7 +2709,7 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
 
         /* Read response, possibly skipping pubsub/push messages. */
         while (1) {
-            if (cliReadReply(output_raw) != VALKEY_OK) {
+            if (cliReadReplyInternal(output_raw, rdma_retry != NULL) != VALKEY_OK) {
                 zfree(argvlen);
                 return VALKEY_ERR;
             }
@@ -2520,10 +2776,11 @@ static int cliSendCommand(int argc, char **argv, long repeat) {
             break;
         }
         if (config.cluster_reissue_command) {
-            /* If we need to reissue the command, break to prevent a
-               further 'repeat' number of dud interactions */
+            /* Include this redirected attempt, but do not replay completed repetitions. */
+            if (rdma_retry) rdma_retry->remaining = repeat < 0 ? repeat : repeat + 1;
             break;
         }
+        if (rdma_retry) rdma_retry->redirects = 0;
         if (config.interval) usleep(config.interval);
         fflush(stdout); /* Make it grep friendly */
     }
@@ -3185,9 +3442,21 @@ static int issueCommandRepeat(int argc, char **argv, long repeat) {
         return VALKEY_OK;
     }
 
+    cliRdmaRetry rdma_retry = {.remaining = repeat};
+    int rdma_cluster = cliRdmaClusterMode();
     while (1) {
-        if (config.cluster_reissue_command || context == NULL || context->err == VALKEY_ERR_IO ||
-            context->err == VALKEY_ERR_EOF) {
+        if (rdma_cluster && config.cluster_reissue_command) {
+            config.cluster_reissue_command = 0;
+            if (++rdma_retry.redirects > CLI_RDMA_MAX_REDIRECTS) {
+                fprintf(stderr, "Too many RDMA cluster redirects: %s\n", config.last_reply->str);
+                return VALKEY_ERR;
+            }
+            /* A second redirect for the same execution may indicate that a
+             * cached destination is still reachable but no longer current. */
+            if (cliFollowRdmaRedirect(rdma_retry.redirects > 1) != VALKEY_OK) return VALKEY_ERR;
+            repeat = rdma_retry.remaining;
+        } else if (config.cluster_reissue_command || context == NULL || context->err == VALKEY_ERR_IO ||
+                   context->err == VALKEY_ERR_EOF || (rdma_cluster && context->err)) {
             if (cliConnect(CC_FORCE) != VALKEY_OK) {
                 cliPrintContextError();
                 config.cluster_reissue_command = 0;
@@ -3201,10 +3470,11 @@ static int issueCommandRepeat(int argc, char **argv, long repeat) {
                 return VALKEY_ERR;
             }
         }
-        if (cliSendCommand(argc, argv, repeat) != VALKEY_OK) {
+        if (cliSendCommand(argc, argv, repeat, rdma_cluster ? &rdma_retry : NULL) != VALKEY_OK) {
             cliPrintContextError();
             valkeyFree(context);
             context = NULL;
+            if (rdma_cluster) resetConfig();
             return VALKEY_ERR;
         }
 
@@ -10220,6 +10490,8 @@ int main(int argc, char **argv) {
         clusterManagerMode(proc);
     }
 
+    if (cliRdmaClusterMode()) atexit(cliClearRdmaTopology);
+
     /* Latency mode */
     if (config.latency_mode) {
         if (cliConnect(0) == VALKEY_ERR) exit(1);
@@ -10324,7 +10596,9 @@ int main(int argc, char **argv) {
         if (cliConnect(0) != VALKEY_OK) exit(1);
         return evalMode(argc, argv);
     } else {
-        cliConnect(CC_QUIET);
+        /* Let the command path report an RDMA discovery failure without
+         * first attempting the same initialization as a quiet probe. */
+        if (!cliRdmaClusterMode()) cliConnect(CC_QUIET);
         return noninteractive(argc, argv);
     }
 }
